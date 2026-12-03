@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm, macos-14]
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm, macos-26]
 
     steps:
       - name: Install dependencies (macos only)
@@ -51,11 +51,11 @@ jobs:
           machine: ${{ matrix.os }}
           tags: "CI/CD,Test PR & Periodic-Workflow"
           gmt-api-token: ${{ secrets.GMT_API_TOKEN }}
-          co2-calculation-method: "location-based"
-          co2-grid-intensity-api-token: ${{ secrets.ELECTRICITY_MAPS_ALT_TOKEN_INFO_AT_GCS }}
+          co2-calculation-method: "constant"
+          co2-grid-intensity-constant: 472
 
-      - name: Initialize Energy Estimation (macos-14)
-        if: ${{ contains(matrix.os, 'macos-14') }}
+      - name: Initialize Energy Estimation (macOS)
+        if: ${{ contains(matrix.os, 'macos') }}
         uses: ./
         with:
           task: start-measurement
@@ -63,8 +63,8 @@ jobs:
           machine: ${{ matrix.os }}
           tags: "CI/CD,Test PR & Periodic-Workflow"
           gmt-api-token: ${{ secrets.GMT_API_TOKEN }}
-          co2-calculation-method: "location-based"
-          co2-grid-intensity-api-token: ${{ secrets.ELECTRICITY_MAPS_ALT_TOKEN_INFO_AT_GCS }}
+          co2-calculation-method: "constant"
+          co2-grid-intensity-constant: 472
           machine-power-data: "macos-14-mac-mini-m1.sh"
 
       - name: working step
@@ -192,7 +192,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          if [[ "${{ matrix.os }}" == *macos-14* ]]; then
+          if [[ "${{ matrix.os }}" == *macos* ]]; then
             min=4.44
             max=5.44
           else
@@ -235,8 +235,8 @@ jobs:
           job_id=${{ job.check_run_id }}
           workflow_id=$(curl -s -H "Authorization: Bearer ${{github.token}}" "${{ github.api_url }}/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}" | jq -r .workflow_id)
 
-          echo "Curl call as string for debug:" "curl -s 'https://api.green-coding.io/v1/ci/measurements?repo=${repo}&branch=${branch}&workflow=${workflow_id}&start_date=1970-01-01&end_date=3000-01-01&job_id=${job_id}' "
-          data=$(curl -s "https://api.green-coding.io/v1/ci/measurements?repo=${repo}&branch=${branch}&workflow=${workflow_id}&start_date=1970-01-01&end_date=3000-01-01&job_id=${job_id}")
+          echo "Curl call as string for debug:" "curl -s 'https://api.green-coding.io/v2/ci/measurements?repo=${repo}&branch=${branch}&workflow=${workflow_id}&start_date=1970-01-01&end_date=3000-01-01&job_id=${job_id}' "
+          data=$(curl -s "https://api.green-coding.io/v2/ci/measurements?repo=${repo}&branch=${branch}&workflow=${workflow_id}&start_date=1970-01-01&end_date=3000-01-01&job_id=${job_id}")
 
 
 
@@ -250,10 +250,54 @@ jobs:
           fi
 
           energy_uj=$(echo "$data" | jq -r '[.data[][0]] | add')
-          total_carbon_ug=$(echo "$data" | jq -r '[.data[][14]] | add')
-          carbon_grid_intensity_g=$(echo "$data" | jq -r '.data[0][13]')
-          operational_carbon_ug=$(echo "$energy_uj" "$carbon_grid_intensity_g" | awk '{printf "%.9f", ($1 / (3600 * 1000)) * $2}')
-          embodied_carbon_ug=$(echo "$total_carbon_ug" "$operational_carbon_ug" | awk '{printf "%.9f", $1 - $2}')
+          # /v2 columns: 6 = duration_us, 14 = operational_carbon_ug, 15 = embodied_carbon_ug, 16 = note, 17 = total carbon (NULL if a part is missing)
+          # Operational and embodied carbon are sent separately since /v4/ci/measurement/add. Operational carbon (and thus total)
+          # can be NULL if no grid intensity could be determined, so only embodied carbon is required here
+          # jq's add silently skips nulls (and returns null if all are null, which awk turns into 0), so reject them first
+          if ! echo "$data" | jq -e 'all(.data[]; .[15] != null)' >/dev/null ; then
+            echo 'API returned measurements without embodied_carbon_ug (idx 15)'
+            exit 1
+          fi
+          embodied_carbon_ug=$(echo "$data" | jq -r '[.data[][15]] | add')
+
+          # Cross-check the embodied carbon returned by the API against a self calculated value from the duration.
+          # Mirrors scripts/make_measurement.sh + misc.sh::get_embodied_co2: duration is rounded to 2 decimals in seconds,
+          # embodied = SCI_M * duration_s / SCI_USAGE_DURATION and then truncated to integer ug.
+          # Constants are the ones for github_EPYC_7763_4_CPU_shared.sh in scripts/vars.sh::cpu_vars
+          sci_m="35990.625"
+          sci_usage_duration="126144000"
+          self_embodied_carbon_ug=$(echo "$data" | jq -r '.data[][6]' | awk -v m="$sci_m" -v u="$sci_usage_duration" '{t = sprintf("%.2f", $1 / 1000000); sum += int(sprintf("%.9f", m * t / u) * 1000000)} END {printf "%d", sum}')
+          row_count=$(echo "$data" | jq -r '.data | length')
+          # Exact match expected. Allow 1 ug per row for floating point differences between awk implementations
+          if ! echo "$embodied_carbon_ug" "$self_embodied_carbon_ug" "$row_count" | awk '{d = $1 - $2; if (d < 0) d = -d; exit !(d <= $3)}'; then
+            echo "Embodied carbon from API (${embodied_carbon_ug} ug) does not match self calculated embodied carbon (${self_embodied_carbon_ug} ug). Allowed deviation: ${row_count} ug"
+            exit 1
+          fi
+          echo "Embodied carbon from API (${embodied_carbon_ug} ug) matches self calculated embodied carbon (${self_embodied_carbon_ug} ug)"
+
+          # Test runs with co2-calculation-method "constant", so operational carbon and total carbon must be present
+          grid_intensity_constant="472" # must match co2-grid-intensity-constant of the start-measurement steps
+          if ! echo "$data" | jq -e --argjson ci "$grid_intensity_constant" 'all(.data[]; .[13] == $ci and .[14] != null and .[17] != null)' >/dev/null ; then
+            echo "API returned measurements with carbon_intensity_g (idx 13) != ${grid_intensity_constant} or without operational_carbon_ug (idx 14) or total carbon (idx 17)"
+            exit 1
+          fi
+          operational_carbon_ug=$(echo "$data" | jq -r '[.data[][14]] | add')
+
+          # Cross-check the operational carbon returned by the API against a self calculated value from the energy.
+          # Mirrors misc.sh::get_energy_co2: kWh = J / 3600000 (9 decimals), g = kWh * intensity (9 decimals), then truncated to integer ug.
+          self_operational_carbon_ug=$(echo "$data" | jq -r '.data[][0]' | awk -v ci="$grid_intensity_constant" '{kwh = sprintf("%.9f", ($1 / 1000000) / 3600000); sum += int(sprintf("%.9f", kwh * ci) * 1000000)} END {printf "%d", sum}')
+          # energy_uj is itself truncated from the Joule value the client used, so allow 1 ug per row
+          if ! echo "$operational_carbon_ug" "$self_operational_carbon_ug" "$row_count" | awk '{d = $1 - $2; if (d < 0) d = -d; exit !(d <= $3)}'; then
+            echo "Operational carbon from API (${operational_carbon_ug} ug) does not match self calculated operational carbon (${self_operational_carbon_ug} ug). Allowed deviation: ${row_count} ug"
+            exit 1
+          fi
+          echo "Operational carbon from API (${operational_carbon_ug} ug) matches self calculated operational carbon (${self_operational_carbon_ug} ug)"
+
+          total_carbon_ug=$(echo "$data" | jq -r '[.data[][17]] | add')
+          if [ "$total_carbon_ug" -ne $((operational_carbon_ug + embodied_carbon_ug)) ]; then
+            echo "Total carbon from API (${total_carbon_ug} ug) is not operational + embodied carbon ($((operational_carbon_ug + embodied_carbon_ug)) ug)"
+            exit 1
+          fi
 
           time_us=$(echo "$data" | jq -r '[.data[][6]] | add')
           cpu_utilization_weighted_avg=$(echo "$data" | jq -r '(.data | map(.[8]*.[6]) | add) / (.data | map(.[6]) | add)')
@@ -302,9 +346,12 @@ jobs:
             exit 1
           fi
 
-          # Gate around 41.02 Joules as stated earlier
-          if [ "$normalized_energy_uj" -lt 38000000 ] || [ "$normalized_energy_uj" -gt 45000000 ]; then
-            echo "Energy uJ was out of bounds. Should be between 40000000 uJ and 45000000 uJ. Was ${normalized_energy_uj} uJ"
+          # Gate around 36.59 Joules (normalized). Re-baselined on ubuntu-22.04 (x86_64) from
+          # https://github.com/green-coding-solutions/eco-ci-energy-estimation/actions/runs/47072955807
+          energy_min_uj=33000000
+          energy_max_uj=41000000
+          if [ "$normalized_energy_uj" -lt "$energy_min_uj" ] || [ "$normalized_energy_uj" -gt "$energy_max_uj" ]; then
+            echo "Energy uJ was out of bounds. Should be between ${energy_min_uj} uJ and ${energy_max_uj} uJ. Was ${normalized_energy_uj} uJ"
             exit 1
           fi
 
@@ -313,7 +360,12 @@ jobs:
             exit 1
           fi
 
-          if [ "$normalized_embodied_carbon_ug" -lt 285300. ] || [ "$normalized_embodied_carbon_ug" -gt 285400 ]; then
-            echo "Normalized embodied carbon was out of bounds. Should be between 285300 ug and 285400 ug. Was ${normalized_embodied_carbon_ug} ug"
+          # Theoretical value is SCI_M / SCI_USAGE_DURATION = 35990.625 / 126144000 * 1e9 = 285313.8 ug per 1000 s.
+          # Per lap the duration is rounded to 2 decimals and the ug value truncated, so the measured value drifts
+          # by a few tens of ug (e.g. 285279 in run 47072955807). The exact per-row check is done in "Validate sent data to API"
+          embodied_min_ug=285000
+          embodied_max_ug=285600
+          if [ "$normalized_embodied_carbon_ug" -lt "$embodied_min_ug" ] || [ "$normalized_embodied_carbon_ug" -gt "$embodied_max_ug" ]; then
+            echo "Normalized embodied carbon was out of bounds. Should be between ${embodied_min_ug} ug and ${embodied_max_ug} ug. Was ${normalized_embodied_carbon_ug} ug"
             exit 1
           fi

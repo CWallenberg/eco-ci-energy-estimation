@@ -1,5 +1,9 @@
 # Eco CI
 
+Part of the Green Software Landscape
+
+[![CI Pipeline](https://raw.githubusercontent.com/bundesverband-green-software/landscape/refs/heads/main/badges/ci-pipeline.svg)](https://landscape.bundesverband-green-software.de)
+
 Eco CI is a project aimed at estimating energy consumption in continuous integration (CI) environments. It provides functionality to calculate the energy consumption of CI jobs based on the power consumption characteristics of the underlying hardware.
 
 
@@ -63,7 +67,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Start Measurement
-        uses: green-coding-solutions/eco-ci-energy-estimation@v5 # use hash or @vX here (See note below)
+        uses: green-coding-solutions/eco-ci-energy-estimation@v6 # use hash or @vX here (See note below)
         with:
           task: start-measurement
         # continue-on-error: true # recommended setting for production. See notes below.
@@ -76,7 +80,7 @@ jobs:
           submodules: 'true'
 
       - name: Checkout Repo Measurement
-        uses: green-coding-solutions/eco-ci-energy-estimation@v5 # use hash or @vX here (See note below)
+        uses: green-coding-solutions/eco-ci-energy-estimation@v6 # use hash or @vX here (See note below)
         with:
           task: get-measurement
           label: 'repo checkout'
@@ -94,7 +98,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Setup Python Measurment
-        uses: green-coding-solutions/eco-ci-energy-estimation@v5 # use hash or @vX here (See note below)
+        uses: green-coding-solutions/eco-ci-energy-estimation@v6 # use hash or @vX here (See note below)
         with:
           task: get-measurement
           label: 'python setup'
@@ -106,14 +110,14 @@ jobs:
           pytest
 
       - name: Tests measurement
-        uses: green-coding-solutions/eco-ci-energy-estimation@v5 # use hash or @vX here (See note below)
+        uses: green-coding-solutions/eco-ci-energy-estimation@v6 # use hash or @vX here (See note below)
         with:
           task: get-measurement
           label: 'pytest'
         # continue-on-error: true # recommended setting for production. See notes below.
 
       - name: Show Energy Results
-        uses: green-coding-solutions/eco-ci-energy-estimation@v5 # use hash or @vX here (See note below)
+        uses: green-coding-solutions/eco-ci-energy-estimation@v6 # use hash or @vX here (See note below)
         with:
           task: display-results
         # continue-on-error: true # recommended setting for production. See notes below.
@@ -154,7 +158,7 @@ jobs:
         - `gmt-api-token`: (optional)
             - If you are not using the default user for the GMT API supply your auth token. We recommend to have this as a GitHub Secret.
         - `api-endpoint-add`: (optional)
-            - When using the GMT Dashboard and / or CarbonDB specify the endpoint URL to send to. Defaults to "https://api.green-coding.io/v3/ci/measurement/add"
+            - When using the GMT Dashboard and / or CarbonDB specify the endpoint URL to send to. Defaults to "https://api.green-coding.io/v4/ci/measurement/add"
         - `api-endpoint-badge-get`: (optional)
             - When using the GMT Dashboard and / or CarbonDB specify the endpoint URL to get the badge from to. Defaults to "https://api.green-coding.io//v1/ci/badge/get
 - `get-measurement`: Measures the energy at this point in time since either the start-measurement or last get-measurement action call.
@@ -162,7 +166,7 @@ jobs:
 
 - `display-results`: Outputs the energy results to the`$GITHUB_STEP_SUMMARY`. Creates a table that shows the energy results of all the `get-measurements`, and then a final row for the entire run. Displays the average cpu utilization, the total Joules used, and average wattage for each measurement+total run. This badge will always be updated to display the total energy of the most recent run of the workflow that generated this badge. The total measurement of this task is provided as output `data-total-json` in json format (see example below).
     - `pr-comment`: (optional) (default: false)
-        - if on, will post a comment on the PR issue with the Eco CI results. only occurs if the triggering event is a pull_request
+        - if on, will post a comment on the PR issue with the Eco CI results. only occurs if the triggering event is a pull_request and `display-table` is on
         - remember to set `pull-requests: write` to true in your workflow file
     - `display-table`: (optional) (default: true)
     - `display-badge`: (optional) (default: true)
@@ -199,9 +203,9 @@ with `continue-on-error:true`, as energy and CO2 metrics is not critical to the 
 
 ```yaml
       - name: Eco CI Energy Estimation
-        uses: green-coding-solutions/eco-ci-energy-estimation@v5
+        uses: green-coding-solutions/eco-ci-energy-estimation@v6
         with:
-          task: final-measurement
+          task: display-results
         continue-on-error: true
 ```
 
@@ -223,7 +227,7 @@ Here is an example demonstrating how this can be achieved:
           submodules: 'true'
 
       - name: Checkout Repo Measurment
-        uses: green-coding-solutions/eco-ci-energy-estimation@v5
+        uses: green-coding-solutions/eco-ci-energy-estimation@v6
         id: checkout-step
         with:
           task: get-measurement
@@ -234,7 +238,7 @@ Here is an example demonstrating how this can be achieved:
           echo "total json: ${{ steps.checkout-step.outputs.data-lap-json }}"
 
       - name: Show Energy Results
-        uses: green-coding-solutions/eco-ci-energy-estimation@v5
+        uses: green-coding-solutions/eco-ci-energy-estimation@v6
         id: total-measurement-step
         with:
           task: display-results
@@ -256,7 +260,7 @@ jobs:
       actions: read
     steps:
       - name: Eco CI - Start Measurement
-        uses: green-coding-solutions/eco-ci-energy-estimation@v5
+        uses: green-coding-solutions/eco-ci-energy-estimation@v6
         with:
           task: start-measurement
  ```
@@ -338,7 +342,7 @@ variables:
 
 
 #### Artifacts for GitLab
-For each job you can export the artifacts. We currently export the pipeline data as a regular artifact, as well as make use of GitLab's [Metric Report](https://docs.gitlab.com/ee/ci/testing/metrics_reports.html) artifact (which we output to the default metrics.txt):
+For each job you can export the artifacts. We currently export the pipeline data as a regular artifact, as well as make use of GitLab's [Metric Report](https://docs.gitlab.com/ci/testing/metrics_reports/) artifact (which we output to the default metrics.txt) and GitLab's [Annotations Report](https://docs.gitlab.com/ci/yaml/artifacts_reports/#artifactsreportsannotations) artifact:
 
 ```
 artifacts:
@@ -346,9 +350,14 @@ artifacts:
       - eco-ci-output.txt
     reports:
       metrics: metrics.txt
+      annotations: eco-ci-annotations.json
 ```
 
-By default, metrics.txt is copied into [`$CI_PROJECT_DIR`](https://docs.gitlab.com/ci/variables/predefined_variables/#predefined-variables). If necessary, the target location of all artifacts can be adjusted in [`eco-ci-gitlab.yml`](https://github.com/green-coding-solutions/eco-ci-energy-estimation/blob/main/eco-ci-gitlab.yml) using appropriate copy commands.
+The metrics report shows the energy values in the merge request widget and compares them with the target branch. GitLab only processes it on the Premium and Ultimate tiers. On the Free tier it is ignored without an error.
+
+The annotations report adds a link to the Eco CI dashboard on the job page. It is available on all tiers. The file `eco-ci-annotations.json` is only created when `ECO_CI_SEND_DATA` is `true`, as the dashboard has no data otherwise. If it is missing, GitLab only shows a warning in the job log.
+
+By default, metrics.txt and eco-ci-annotations.json are copied into [`$CI_PROJECT_DIR`](https://docs.gitlab.com/ci/variables/predefined_variables/#predefined-variables). If necessary, the target location of all artifacts can be adjusted in [`eco-ci-gitlab.yml`](https://github.com/green-coding-solutions/eco-ci-energy-estimation/blob/main/eco-ci-gitlab.yml) using appropriate copy commands.
 
 #### Gitlab sample file
 
@@ -464,7 +473,7 @@ export PATH="/opt/homebrew/opt/coreutils/libexec/gnubin:$PATH" # if macOS
 
 ## Note on the integration / Auto-Updates
 - If you want the extension to automatically update within a version number, use the convenient @vX form. 
-  + `uses: green-coding-solutions/eco-ci-energy-estimation@v5 # will pick the latest minor v5.x`
+  + `uses: green-coding-solutions/eco-ci-energy-estimation@v6 # will pick the latest minor v6.x`
   + In case of a major change from @v4 to @v5 you need to upgrade manually. The upside is: If you use dependabot it will create a PR for you as it understands the notation
     
 - If you want to pin the dependency and want to audit every release we recommend using the hash notation

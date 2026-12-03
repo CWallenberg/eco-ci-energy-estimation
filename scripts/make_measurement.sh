@@ -5,6 +5,19 @@ set -euo pipefail
 source "$(dirname "$0")/vars.sh"
 read_vars
 
+# Removes trailing newlines and replaces inner newlines with spaces (e.g. values from multi-line YAML strings).
+# Labels end up in table rows, metrics.txt lines and JSON, which all expect a single line
+function single_line() {
+    local value
+    value="$(printf '%s' "$1")" # command substitution removes trailing newlines
+    printf '%s' "${value//$'\n'/ }"
+}
+
+# Encodes a value as one JSON string. jq -R alone would encode every line as a separate string
+function json_string() {
+    single_line "$1" | jq -Rs .
+}
+
 function make_inference_single() {
     local utilization=$1
     local power_data_file_path="$(dirname "$0")/../machine-power-data/${ECO_CI_MACHINE_POWER_DATA}"
@@ -67,7 +80,8 @@ function make_inference() {
 }
 
 function make_measurement() {
-    local label="$1"
+    local label
+    label="$(single_line "$1")"
 
     # First get values, in case any are unbound
     # this will set them to an empty string if they are missing entirely
@@ -143,17 +157,23 @@ function make_measurement() {
             ECO_CI_CO2EQ_EMBODIED=${ECO_CI_CO2EQ_EMBODIED:-}  # Default to an empty string if unset
             ECO_CI_CO2EQ_ENERGY=${ECO_CI_CO2EQ_ENERGY:-}      # Default to an empty string if unset
 
-            if [ -n "$ECO_CI_CO2EQ_EMBODIED" ] && [ -n "$ECO_CI_CO2EQ_ENERGY" ]; then # We only check for co2 as if this is set the others should be set too
-                local carbon_ug=$(echo "${ECO_CI_CO2EQ_EMBODIED} ${ECO_CI_CO2EQ_ENERGY} 1000000" | awk '{printf "%d", ($1 + $2) * $3 }')
-            else
-                local carbon_ug='null'
+            # Operational and embodied carbon are sent separately, as they can be available independently
+            # (embodied needs only machine data, operational needs a carbon intensity)
+            local operational_carbon_ug='null'
+            local embodied_carbon_ug='null'
+
+            if [ -n "$ECO_CI_CO2EQ_ENERGY" ]; then
+                operational_carbon_ug=$(echo "${ECO_CI_CO2EQ_ENERGY} 1000000" | awk '{printf "%d", $1 * $2 }')
+            fi
+            if [ -n "$ECO_CI_CO2EQ_EMBODIED" ]; then
+                embodied_carbon_ug=$(echo "${ECO_CI_CO2EQ_EMBODIED} 1000000" | awk '{printf "%d", $1 * $2 }')
             fi
 
             local energy_uj=$(echo "${step_energy} 1000000" | awk '{printf "%d", $1 * $2}' | cut -d '.' -f 1)
 
             local tags_as_json_list=''
             if [[ "$ECO_CI_FILTER_TAGS" != '' ]]; then # prevent sending [""] array if empty
-              tags_as_json_list=$(echo  $ECO_CI_FILTER_TAGS | jq -Rr @json | sed 's/,/\",\"/g' )
+              tags_as_json_list=$(json_string "${ECO_CI_FILTER_TAGS}" | sed 's/,/\",\"/g' )
             fi
 
 
@@ -163,33 +183,34 @@ function make_measurement() {
                 -H 'Content-Type: application/json' \
                 -H "X-Authentication: ${ECO_CI_GMT_API_TOKEN}" \
                 -d "{
-                \"energy_uj\":\"${energy_uj}\",
-                \"cpu\": $(echo $ECO_CI_MODEL_NAME | jq -Rr @json),
+                \"energy_uj\":${energy_uj},
+                \"cpu\": $(json_string "${ECO_CI_MODEL_NAME}"),
                 \"commit_hash\":\"${ECO_CI_COMMIT_HASH}\",
                 \"repo\":\"${ECO_CI_REPOSITORY}\",
                 \"branch\":\"${ECO_CI_BRANCH}\",
-                \"workflow\":\"${ECO_CI_WORKFLOW_ID}\",
+                \"workflow_id\":\"${ECO_CI_WORKFLOW_ID}\",
                 \"run_id\":\"${ECO_CI_RUN_ID}\",
-                \"label\": $(echo $label | jq -Rr @json),
+                \"label\": $(json_string "${label}"),
                 \"source\":\"${ECO_CI_SOURCE}\",
-                \"cpu_util_avg\":\"${cpu_avg}\",
-                \"duration_us\":\"${step_time_us}\",
-                \"workflow_name\": $(echo $ECO_CI_WORKFLOW_NAME | jq -Rr @json),
-                \"filter_type\": $(echo $ECO_CI_FILTER_TYPE | jq -Rr @json),
-                \"filter_project\": $(echo $ECO_CI_FILTER_PROJECT | jq -Rr @json) ,
-                \"filter_machine\": $(echo $ECO_CI_FILTER_MACHINE | jq -Rr @json),
+                \"cpu_util_avg\":${cpu_avg},
+                \"duration_us\":${step_time_us},
+                \"workflow_name\": $(json_string "${ECO_CI_WORKFLOW_NAME}"),
+                \"filter_type\": $(json_string "${ECO_CI_FILTER_TYPE}"),
+                \"filter_project\": $(json_string "${ECO_CI_FILTER_PROJECT}") ,
+                \"filter_machine\": $(json_string "${ECO_CI_FILTER_MACHINE}"),
                 \"filter_tags\":[${tags_as_json_list}],
                 \"lat\":\"${ECO_CI_GEO_LAT:-""}\",
                 \"lon\":\"${ECO_CI_GEO_LON:-""}\",
                 \"city\":\"${ECO_CI_GEO_CITY:-""}\",
                 \"ip\":\"${ECO_CI_GEO_IP:-""}\",
                 \"carbon_intensity_g\":${ECO_CI_CO2I:-"null"},
-                \"carbon_ug\":${carbon_ug},
+                \"operational_carbon_ug\":${operational_carbon_ug},
+                \"embodied_carbon_ug\":${embodied_carbon_ug},
                 \"os_name\":\"${ECO_CI_OS_NAME:-"a"}\",
                 \"cpu_arch\":\"${ECO_CI_CPU_ARCH:-"b"}\",
                 \"job_id\":\"${ECO_CI_JOB_ID:-"c"}\",
                 \"version\":\"${ECO_CI_VERSION:-"c"}\",
-                \"note\":  $(echo $ECO_CI_STEP_NOTE | jq -Rr @json)
+                \"note\":  $(json_string "${ECO_CI_STEP_NOTE}")
             }" 2>&1 || true)
 
             local http_code=$(echo "$curl_response" | tail -n 1)
